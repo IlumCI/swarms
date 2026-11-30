@@ -302,22 +302,6 @@ class SwarmRouter(SerializableMixin):
         director_settings: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
-        """Initialize the router and validate its configuration.
-
-        See the class docstring for the full parameter list. After assigning
-        all fields this method:
-
-        1. Builds the swarm factory dispatch table (_swarm_factory) and an
-           empty swarm cache (_swarm_cache).
-        2. If autosave=True, creates the workspace dir and saves
-           config.json.
-        3. Runs reliability_check, which validates swarm_type,
-           rearrange_flow, and max_loops, then calls setup to
-           wire collaboration prompts and agent listing.
-
-        Raises:
-            SwarmRouterConfigError: If the configuration fails validation.
-        """
         if kwargs:
             logger.warning(
                 f"SwarmRouter ignored unknown arguments: {sorted(kwargs)}"
@@ -392,7 +376,8 @@ class SwarmRouter(SerializableMixin):
             )
 
     def reliability_check(self):
-        """Validate the router configuration and finish setup.
+        """
+        Validate the router configuration and finish setup.
 
         Checks performed (in order):
             * swarm_type is not None.
@@ -407,10 +392,6 @@ class SwarmRouter(SerializableMixin):
 
         On success, calls setup to apply collaboration prompts and
         agent listing.
-
-        Raises:
-            SwarmRouterConfigError: If any check above fails. The error is also
-                logged with a full traceback before being re-raised.
         """
         try:
             if self.verbose:
@@ -1121,79 +1102,45 @@ class SwarmRouter(SerializableMixin):
         img: Optional[str] = None,
         imgs: Optional[List[str]] = None,
         *args,
+        max_workers: Optional[int] = None,
         **kwargs,
     ) -> List[Any]:
-        """Execute each task in tasks with repeated calls to run.
+        """
+        Run every task and return the results in task order.
+
+        Hands the list to the swarm's own batch_run when it has one, unless
+        fallback swarms or max_workers are set. Otherwise the tasks run in
+        parallel, each through run on its own copy of the router.
 
         Args:
-            tasks (List[str]): Tasks to execute sequentially.
-            img (str, optional): Image payload passed to each run.
-            imgs (List[str], optional): Additional image payload forwarded via
-                kwargs to swarm implementations that support it.
-            *args: Positional arguments forwarded to each run call.
-            **kwargs: Keyword arguments forwarded to each run call.
+            tasks (List[str]): Tasks to execute.
+            img (str, optional): One image given to every task.
+            imgs (List[str], optional): One image per task, paired by
+                position. Used in place of img when both are given.
+            *args: Positional arguments forwarded to the swarm's batch_run,
+                or to each run call.
+            max_workers (int, optional): Thread limit for the parallel path,
+                which setting it selects. Defaults to one thread per task.
+            **kwargs: Keyword arguments forwarded the same way as args.
 
         Returns:
-            List[Any]: Results in the same order as tasks.
-
-        Raises:
-            RuntimeError: If any task execution fails.
+            List[Any]: The results, in task order.
         """
         if self.verbose:
-            self._log("info", f"Executing batch of tasks: {tasks}")
+            self._log(
+                "info",
+                f"SwarmRouter '{self.name}': Executing {len(tasks)} task(s)",
+            )
+
+        if imgs is None and img is not None:
+            imgs = [img] * len(tasks)
         if imgs is not None:
             kwargs["imgs"] = imgs
-        try:
-            results = []
-            for task in tasks:
-                try:
-                    result = self.run(task, img=img, *args, **kwargs)
-                    results.append(result)
-                except Exception as e:
-                    raise RuntimeError(
-                        f"SwarmRouter: Error executing batch task on swarm: {e} "
-                        f"Traceback: {traceback.format_exc()}"
-                    )
-            return results
-        except Exception as e:
-            if self.verbose:
-                self._log(
-                    "error",
-                    f"Error executing batch of tasks: {e} Traceback: {traceback.format_exc()}",
-                )
-            raise e
 
-    def concurrent_run(
-        self,
-        tasks: List[str],
-        imgs: Optional[List[str]] = None,
-        *args,
-        **kwargs,
-    ) -> List[Any]:
-        """Execute tasks through run in parallel.
-
-        The concurrent counterpart to batch_run, which runs the same
-        tasks one after another. Results come back in task order, so element
-        i is always the result for tasks[i].
-
-        Args:
-            tasks (List[str]): Tasks to execute in parallel.
-            imgs (List[str], optional): One image per task, paired by
-                position. Must be the same length as tasks.
-            *args: Positional arguments forwarded to each run call.
-            **kwargs: Keyword arguments forwarded to each run call.
-
-        Returns:
-            List[Any]: One result per task, in task order.
-
-        Raises:
-            ValueError: If imgs is given and is not one per task.
-            Exception: Re-raised if any execution fails.
-        """
-        self._log(
-            "info",
-            f"SwarmRouter '{self.name}': Executing {len(tasks)} task(s) concurrently",
-        )
+        if max_workers is None and not self.fallback_swarms:
+            swarm = self._create_swarm()
+            if callable(getattr(swarm, "batch_run", None)):
+                return swarm.batch_run(tasks, *args, **kwargs)
 
         def run_on_copy(task: str, *run_args, **run_kwargs) -> Any:
             # One swarm, and so one conversation, per concurrent task.
@@ -1202,14 +1149,10 @@ class SwarmRouter(SerializableMixin):
             router.swarm = None
             return router.run(task, *run_args, **run_kwargs)
 
-        try:
-            return run_concurrently(
-                run_on_copy, tasks, *args, imgs=imgs, **kwargs
-            )
-        except Exception as e:
-            if self.verbose:
-                self._log(
-                    "error",
-                    f"Error executing tasks concurrently: {e} Traceback: {traceback.format_exc()}",
-                )
-            raise e
+        return run_concurrently(
+            run_on_copy,
+            tasks,
+            *args,
+            max_workers=max_workers,
+            **kwargs,
+        )
