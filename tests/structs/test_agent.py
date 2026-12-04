@@ -20,6 +20,10 @@ from swarms import Agent
 from swarms.agents.tool_manager import ToolManager
 from swarms.agents.autonomous_loop import AutonomousAgentLoop
 from swarms.structs.agent import DEFAULT_AGENT_DESCRIPTION
+from swarms.structs.transforms import (
+    MessageTransforms,
+    TransformConfig,
+)
 from swarms.schemas.agent_errors import (
     AgentInitializationError,
     AgentLLMError,
@@ -2254,6 +2258,7 @@ class TestRunBatchedImagePairing:
     def _agent():
         agent = Agent.__new__(Agent)
         agent.agent_name = "batched"
+        agent.reset = lambda: None
         return agent
 
     def test_tasks_without_images_run(self):
@@ -2285,6 +2290,22 @@ class TestRunBatchedImagePairing:
                 Agent.run_batched(
                     agent, ["t1", "t2", "t3"], imgs=["a.png"]
                 )
+
+    def test_each_task_is_sent_without_earlier_tasks(self, tmp_path):
+        sent = []
+
+        class RecordingLLM:
+            def run(self, task=None, *args, **kwargs):
+                sent.append(
+                    [m.get("content") for m in kwargs["messages"]]
+                )
+                return f"answer to {task}"
+
+        agent = _flow("batched", RecordingLLM(), tmp_path)
+        results = agent.run_batched(["TASK-A", "TASK-B"])
+
+        assert not any("TASK-A" in str(m) for m in sent[1])
+        assert "TASK-A" not in str(results[1])
 
 
 class TestEmptyToolsList:
@@ -2970,7 +2991,11 @@ class TestIntegerLoopRequest:
             sent.append((task, kwargs.get("messages")))
             return replies[len(sent) - 1]
 
+        async def acall_llm(*args, **kwargs):
+            return call_llm(*args, **kwargs)
+
         monkeypatch.setattr(agent, "call_llm", call_llm)
+        monkeypatch.setattr(agent, "acall_llm", acall_llm)
         return sent
 
     def test_the_task_is_sent_as_a_user_message(self, monkeypatch):
@@ -2986,13 +3011,21 @@ class TestIntegerLoopRequest:
             for m in messages
         )
 
-    def test_tool_results_are_paired_across_loops(self, monkeypatch):
+    @pytest.mark.parametrize("use_arun", [False, True])
+    @pytest.mark.parametrize(
+        "fails, expected", [(False, "sunny"), (True, "Error: ")]
+    )
+    def test_tool_results_are_paired_across_loops(
+        self, monkeypatch, fails, expected, use_arun
+    ):
         def get_weather(city: str) -> str:
             """Return the weather for a city.
 
             Args:
                 city: The city name.
             """
+            if fails:
+                raise RuntimeError("weather API down")
             return f"{city}: sunny"
 
         agent = self._agent(max_loops=2, tools=[get_weather])
@@ -3008,7 +3041,10 @@ class TestIntegerLoopRequest:
             monkeypatch, agent, [[call], "It is sunny in Paris."]
         )
 
-        agent.run("weather in Paris?")
+        if use_arun:
+            asyncio.run(agent.arun("weather in Paris?"))
+        else:
+            agent.run("weather in Paris?")
 
         messages = sent[1][1]
         turn = next(
@@ -3016,11 +3052,16 @@ class TestIntegerLoopRequest:
         )
         assert messages[turn + 1]["role"] == "tool"
         assert messages[turn + 1]["tool_call_id"] == "w1"
-        assert "sunny" in messages[turn + 1]["content"]
+        assert expected in messages[turn + 1]["content"]
 
     def test_transforms_keep_the_flattened_prompt(self, monkeypatch):
-        agent = self._agent(max_loops=1)
-        agent.transforms = object()
+        transforms = MessageTransforms(TransformConfig())
+        agent = self._agent(max_loops=1, transforms=transforms)
+        assert agent.transforms is transforms
+        with pytest.raises(
+            TypeError, match="MessageTransforms, not int"
+        ):
+            self._agent(transforms=5)
         sent = self._capture(monkeypatch, agent, ["done"])
         monkeypatch.setattr(
             "swarms.structs.agent.handle_transforms",
