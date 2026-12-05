@@ -93,6 +93,18 @@ def test_lmsr_matches_blog_example():
     assert prices[2] > 0.5
 
 
+def test_lmsr_survives_bets_that_push_a_price_below_float_range():
+    market = LMSRMarketMaker([0.5, 0.5], liquidity=1)
+
+    market.buy(0, 400)
+    market.buy(0, 400)
+
+    assert market.buy(1, 700) == pytest.approx(1500.69, abs=0.01)
+    assert market.prices() == pytest.approx([0, 1])
+    assert market.buy(0, 1000) == pytest.approx(1700)
+    assert market.prices() == pytest.approx([1, 0])
+
+
 def test_parse_trades_clamps_to_budget():
     reply = "BUY 1 6\nbuy 3 6\nBUY 9 1\nBUY 2 0"
 
@@ -351,3 +363,38 @@ def test_response_format_updated_in_place_without_rebuilding_llm():
 
     assert rebuilds == []
     assert all(agent.llm.response_format is None for agent in agents)
+
+
+def test_text_mode_prompts_ask_for_the_lines_the_market_reads():
+    prompts: List[str] = []
+
+    class RecordingAgent(StubAgent):
+        def run(self, task: str, img: Optional[str] = None):
+            prompts.append(task)
+            return super().run(task, img)
+
+    agents = [
+        RecordingAgent(f"Trader-{i}", answers, "14")
+        for i, answers in enumerate(
+            [["11", "14"], ["11", "14"], ["66", "66"]]
+        )
+    ]
+
+    PredictionMarket(
+        agents=agents,
+        attempts_per_agent=2,
+        seed=0,
+        use_structured_outputs=False,
+    ).run("Count the colourings.")
+
+    solving = [p for p in prompts if "prediction market" not in p]
+    trading = [p for p in prompts if "prediction market" in p]
+
+    assert solving and trading
+    assert not any("structured output" in p for p in prompts)
+    assert all("\nFINAL ANSWER: <" in p for p in solving)
+    assert all(
+        "\nBELIEF <answer number>: <" in p
+        and "\nBUY <answer number> <chips>" in p
+        for p in trading
+    )
